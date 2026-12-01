@@ -2,32 +2,39 @@
 #include <Arduino.h>
 #include <M5Cardputer.h>
 #include <math.h>
+#include <string.h>
 
 // ============================================================
-// ABYSS.DRUM.exe - CHIPSCREAM v2
-// Target: M5Stack Cardputer ADV
-// Audio: PCM mono, 22050 Hz, 16-bit
+// ABYSS.DRUM.exe - CHIPSCREAM v3.1
+// M5Stack Cardputer ADV
+// 10 tracks / 16 steps / PCM synthesizer
+// Landscape UI: 240 x 135
 // ============================================================
 
-static constexpr uint32_t SAMPLE_RATE = 22050;
-static constexpr int AUDIO_BLOCK = 256;
-static constexpr int TRACKS = 8;
-static constexpr int STEPS = 16;
-static constexpr int VOICE_COUNT = 12;
+#define SAMPLE_RATE 22050
+#define BLOCK_SIZE 256
+#define BUFFER_COUNT 3
+#define TRACKS 10
+#define STEPS 16
+#define VOICE_COUNT 16
 
-static constexpr uint16_t COL_BG      = 0x0841;
-static constexpr uint16_t COL_PANEL   = 0x10A2;
-static constexpr uint16_t COL_WHITE   = 0xFFFF;
-static constexpr uint16_t COL_GREY    = 0x8410;
-static constexpr uint16_t COL_CYAN    = 0x07FF;
-static constexpr uint16_t COL_PINK    = 0xF81F;
-static constexpr uint16_t COL_YELLOW  = 0xFFE0;
-static constexpr uint16_t COL_GREEN   = 0x07E0;
-static constexpr uint16_t COL_RED     = 0xF800;
+// ---------------- COLORS ----------------
+
+static const uint16_t BG     = 0x0841;
+static const uint16_t PANEL  = 0x18E3;
+static const uint16_t WHITE  = 0xFFFF;
+static const uint16_t GREY   = 0x8410;
+static const uint16_t CYAN   = 0x07FF;
+static const uint16_t PINK   = 0xF81F;
+static const uint16_t YELLOW = 0xFFE0;
+static const uint16_t GREEN  = 0x07E0;
+static const uint16_t RED    = 0xF800;
+
+// ---------------- TRACKS ----------------
 
 static const char* trackNames[TRACKS] = {
-  "KICK", "SNAR", "HAT ", "OPEN",
-  "CLAP", "TOM ", "BASS", "LEAD"
+  "KICK", "SNAR", "HAT", "OPEN", "CLAP",
+  "TOM", "BASS", "LEAD", "NOISE", "SCREAM"
 };
 
 static const char stepKeys[STEPS] = {
@@ -35,18 +42,30 @@ static const char stepKeys[STEPS] = {
   'o','p','a','s','d','f','g','h'
 };
 
-static bool pattern[TRACKS][STEPS] = {};
-static bool playing = false;
-static bool fxEnabled = true;
-static bool muted[TRACKS] = {};
-static int selectedTrack = 0;
-static int bpm = 180;
-static int currentStep = 0;
-static int waveform = 0;
+// ---------------- SEQUENCER ----------------
 
-static int16_t audioBuffer[AUDIO_BLOCK];
-static uint64_t sampleCounter = 0;
-static uint64_t nextStepSample = 0;
+bool pattern[TRACKS][STEPS] = {};
+bool muted[TRACKS] = {};
+
+bool playing = false;
+bool effects = true;
+
+int selectedTrack = 0;
+int bpm = 180;
+int currentStep = 0;
+int waveform = 0;
+
+uint64_t sampleClock = 0;
+uint64_t nextStepSample = 0;
+
+// ---------------- AUDIO BUFFERS ----------------
+
+int16_t audioBuffers[BUFFER_COUNT][BLOCK_SIZE];
+int bufferIndex = 0;
+
+uint32_t noiseState = 0xA53C91E7;
+
+// ---------------- VOICES ----------------
 
 struct Voice {
   bool active;
@@ -58,67 +77,69 @@ struct Voice {
   uint32_t length;
 };
 
-static Voice voices[VOICE_COUNT];
+Voice voices[VOICE_COUNT] = {};
 
-static uint32_t noiseSeed = 0x12345678;
+// ---------------- RANDOM ----------------
 
-static uint32_t randomNoise() {
-  noiseSeed ^= noiseSeed << 13;
-  noiseSeed ^= noiseSeed >> 17;
-  noiseSeed ^= noiseSeed << 5;
-  return noiseSeed;
+uint32_t random32() {
+  noiseState ^= noiseState << 13;
+  noiseState ^= noiseState >> 17;
+  noiseState ^= noiseState << 5;
+  return noiseState;
 }
 
-static float noiseSample() {
-  return ((int32_t)(randomNoise() & 0xFFFF) - 32768) / 32768.0f;
+float noiseSample() {
+  return ((int32_t)(random32() & 65535) - 32768) / 32768.0f;
 }
 
-static void startVoice(uint8_t type, float frequency,
-                       float amplitude, uint32_t length) {
-  for (int i = 0; i < VOICE_COUNT; i++) {
-    if (!voices[i].active) {
-      voices[i].active = true;
-      voices[i].type = type;
-      voices[i].phase = 0.0f;
-      voices[i].frequency = frequency;
-      voices[i].amplitude = amplitude;
-      voices[i].age = 0;
-      voices[i].length = length;
-      return;
-    }
-  }
+// ---------------- OSCILLATORS ----------------
 
-  // Reuse the oldest voice if all slots are occupied.
-  int oldest = 0;
-  for (int i = 1; i < VOICE_COUNT; i++) {
-    if (voices[i].age > voices[oldest].age) oldest = i;
-  }
+float oscillator(float phase, int shape) {
+  if (shape == 0)
+    return phase < 0.5f ? 1.0f : -1.0f;
 
-  voices[oldest] = {
-    true, type, 0.0f, frequency, amplitude, 0, length
-  };
-}
+  if (shape == 1)
+    return 1.0f - 4.0f * fabsf(phase - 0.5f);
 
-static float oscillator(float phase, int type) {
-  if (type == 0) {
-    return phase < 0.5f ? 1.0f : -1.0f; // Square
-  }
-
-  if (type == 1) {
-    return 1.0f - 4.0f * fabsf(phase - 0.5f); // Triangle
-  }
-
-  if (type == 2) {
-    return 2.0f * phase - 1.0f; // Saw
-  }
+  if (shape == 2)
+    return 2.0f * phase - 1.0f;
 
   return sinf(phase * 6.2831853f);
 }
 
-static float voiceSample(Voice &v) {
+// ---------------- VOICE CREATION ----------------
+
+void addVoice(uint8_t type, float freq,
+              float amp, uint32_t length) {
+  int slot = -1;
+
+  for (int i = 0; i < VOICE_COUNT; i++) {
+    if (!voices[i].active) {
+      slot = i;
+      break;
+    }
+  }
+
+  if (slot < 0) {
+    slot = 0;
+    for (int i = 1; i < VOICE_COUNT; i++) {
+      if (voices[i].age > voices[slot].age)
+        slot = i;
+    }
+  }
+
+  voices[slot] = {
+    true, type, 0.0f, freq, amp, 0, length
+  };
+}
+
+// ---------------- SYNTHESIS ----------------
+
+float renderVoice(Voice &v) {
   if (!v.active) return 0.0f;
 
   float t = (float)v.age / (float)v.length;
+
   if (t >= 1.0f) {
     v.active = false;
     return 0.0f;
@@ -128,33 +149,40 @@ static float voiceSample(Voice &v) {
   float out = 0.0f;
 
   switch (v.type) {
+
     case 0: { // KICK
-      float freq = 48.0f + 125.0f * expf(-t * 12.0f);
+      float freq = 42.0f + 145.0f * expf(-t * 13.0f);
       v.phase += freq / SAMPLE_RATE;
       if (v.phase >= 1.0f) v.phase -= 1.0f;
       out = sinf(v.phase * 6.2831853f) * env * env;
       break;
     }
 
-    case 1: // SNARE
-      v.phase += v.frequency / SAMPLE_RATE;
+    case 1: { // SNARE
+      v.phase += 190.0f / SAMPLE_RATE;
       if (v.phase >= 1.0f) v.phase -= 1.0f;
-      out = (noiseSample() * 0.75f +
-             sinf(v.phase * 6.2831853f) * 0.25f) * env;
+      out = (noiseSample() * 0.8f +
+             sinf(v.phase * 6.2831853f) * 0.2f) * env;
       break;
+    }
 
     case 2: // CLOSED HAT
-    case 3: // OPEN HAT
-      out = noiseSample() * env;
+      out = noiseSample() * env * 0.65f;
       break;
 
-    case 4: // CLAP
-      out = noiseSample() * env *
-            (fmodf((float)v.age, 900.0f) < 130.0f ? 1.0f : 0.25f);
+    case 3: // OPEN HAT
+      out = noiseSample() * env * 0.55f;
       break;
+
+    case 4: { // CLAP
+      float burst = (fmodf((float)v.age, 1050.0f) < 160.0f)
+                    ? 1.0f : 0.18f;
+      out = noiseSample() * env * burst;
+      break;
+    }
 
     case 5: { // TOM
-      float freq = v.frequency * (1.0f - t * 0.65f);
+      float freq = v.frequency * (1.0f - t * 0.55f);
       v.phase += freq / SAMPLE_RATE;
       if (v.phase >= 1.0f) v.phase -= 1.0f;
       out = sinf(v.phase * 6.2831853f) * env;
@@ -163,10 +191,28 @@ static float voiceSample(Voice &v) {
 
     case 6: // BASS
     case 7: { // LEAD
-      int wave = (v.type == 6) ? 0 : waveform;
       v.phase += v.frequency / SAMPLE_RATE;
       if (v.phase >= 1.0f) v.phase -= 1.0f;
-      out = oscillator(v.phase, wave) * env;
+
+      int shape = (v.type == 6) ? 0 : waveform;
+      out = oscillator(v.phase, shape) * env;
+      break;
+    }
+
+    case 8: { // GLITCH / NOISE
+      float gate = (fmodf((float)v.age, 420.0f) < 180.0f)
+                   ? 1.0f : -0.35f;
+      out = noiseSample() * gate * env;
+      break;
+    }
+
+    case 9: { // SCREAM
+      float wobble = 1.0f + 0.035f * sinf(t * 190.0f);
+      v.phase += (v.frequency * wobble) / SAMPLE_RATE;
+      if (v.phase >= 1.0f) v.phase -= 1.0f;
+
+      out = (oscillator(v.phase, 2) * 0.65f +
+             oscillator(v.phase, 0) * 0.35f) * env;
       break;
     }
   }
@@ -175,80 +221,64 @@ static float voiceSample(Voice &v) {
   return out * v.amplitude;
 }
 
-static void triggerStep(int step) {
-  if (pattern[0][step] && !muted[0])
-    startVoice(0, 55, 0.95f, 4200);
+// ---------------- NOTE TABLES ----------------
 
-  if (pattern[1][step] && !muted[1])
-    startVoice(1, 180, 0.65f, 5000);
+const float bassNotes[16] = {
+  65.41f, 65.41f, 77.78f, 98.00f,
+  87.31f, 77.78f, 116.54f, 98.00f,
+  65.41f, 77.78f, 87.31f, 98.00f,
+  116.54f, 98.00f, 77.78f, 65.41f
+};
 
-  if (pattern[2][step] && !muted[2])
-    startVoice(2, 9000, 0.35f, 1100);
+const float leadNotes[16] = {
+  261.63f, 311.13f, 392.00f, 466.16f,
+  523.25f, 466.16f, 392.00f, 311.13f,
+  622.25f, 523.25f, 466.16f, 392.00f,
+  311.13f, 261.63f, 392.00f, 523.25f
+};
 
-  if (pattern[3][step] && !muted[3])
-    startVoice(3, 7000, 0.38f, 6500);
+// ---------------- STEP TRIGGER ----------------
 
-  if (pattern[4][step] && !muted[4])
-    startVoice(4, 1200, 0.55f, 3500);
+void triggerStep(int step) {
+  if (!muted[0] && pattern[0][step])
+    addVoice(0, 55, 0.90f, 6500);
 
-  if (pattern[5][step] && !muted[5])
-    startVoice(5, 145, 0.65f, 6000);
+  if (!muted[1] && pattern[1][step])
+    addVoice(1, 180, 0.55f, 5200);
 
-  // C minor / Eb / F / G / Bb
-  static const float bassNotes[8] = {
-    65.41f, 77.78f, 87.31f, 98.00f,
-    116.54f, 98.00f, 87.31f, 77.78f
-  };
+  if (!muted[2] && pattern[2][step])
+    addVoice(2, 9000, 0.23f, 1500);
 
-  static const float leadNotes[8] = {
-    261.63f, 311.13f, 392.00f, 466.16f,
-    523.25f, 466.16f, 392.00f, 311.13f
-  };
+  if (!muted[3] && pattern[3][step])
+    addVoice(3, 7000, 0.28f, 6500);
 
-  if (pattern[6][step] && !muted[6])
-    startVoice(6, bassNotes[step % 8], 0.55f, 9000);
+  if (!muted[4] && pattern[4][step])
+    addVoice(4, 1200, 0.42f, 4000);
 
-  if (pattern[7][step] && !muted[7])
-    startVoice(7, leadNotes[step % 8], 0.28f, 6500);
+  if (!muted[5] && pattern[5][step])
+    addVoice(5, 145, 0.55f, 7000);
+
+  if (!muted[6] && pattern[6][step])
+    addVoice(6, bassNotes[step], 0.42f, 11000);
+
+  if (!muted[7] && pattern[7][step])
+    addVoice(7, leadNotes[step], 0.23f, 8500);
+
+  if (!muted[8] && pattern[8][step])
+    addVoice(8, 3000, 0.32f, 2800);
+
+  if (!muted[9] && pattern[9][step])
+    addVoice(9, leadNotes[step] * 0.5f, 0.30f, 10500);
 }
 
-static void renderAudioBlock() {
-  uint64_t samplesPerStep =
-    ((uint64_t)SAMPLE_RATE * 60ULL) / ((uint64_t)bpm * 4ULL);
+// ---------------- DEMO PATTERN ----------------
 
-  for (int i = 0; i < AUDIO_BLOCK; i++) {
-    if (playing && sampleCounter >= nextStepSample) {
-      triggerStep(currentStep);
-      currentStep = (currentStep + 1) % STEPS;
-      nextStepSample += samplesPerStep;
-    }
-
-    float mix = 0.0f;
-
-    for (int v = 0; v < VOICE_COUNT; v++) {
-      if (voices[v].active) mix += voiceSample(voices[v]);
-    }
-
-    if (fxEnabled) {
-      // Saturation + crude bitcrush.
-      mix = tanhf(mix * 2.8f);
-      mix = roundf(mix * 48.0f) / 48.0f;
-    }
-
-    mix *= 0.72f;
-    if (mix > 1.0f) mix = 1.0f;
-    if (mix < -1.0f) mix = -1.0f;
-
-    audioBuffer[i] = (int16_t)(mix * 32767.0f);
-    sampleCounter++;
-  }
-}
-
-static void loadDemoPattern() {
+void demoPattern() {
   memset(pattern, 0, sizeof(pattern));
 
-  // Chaotic chiptune screamo starter.
-  for (int i = 0; i < STEPS; i += 4) pattern[0][i] = true;
+  for (int i = 0; i < 16; i += 4)
+    pattern[0][i] = true;
+
   pattern[0][7] = true;
   pattern[0][14] = true;
 
@@ -256,7 +286,9 @@ static void loadDemoPattern() {
   pattern[1][12] = true;
   pattern[1][15] = true;
 
-  for (int i = 0; i < STEPS; i += 2) pattern[2][i] = true;
+  for (int i = 0; i < 16; i += 2)
+    pattern[2][i] = true;
+
   pattern[3][7] = true;
   pattern[3][15] = true;
 
@@ -279,72 +311,99 @@ static void loadDemoPattern() {
   pattern[7][10] = true;
   pattern[7][12] = true;
   pattern[7][15] = true;
+
+  pattern[8][6] = true;
+  pattern[8][7] = true;
+  pattern[8][14] = true;
+
+  pattern[9][3] = true;
+  pattern[9][7] = true;
+  pattern[9][11] = true;
+  pattern[9][15] = true;
 }
 
-static void clearSelectedTrack() {
+// ---------------- AUDIO RENDER ----------------
+
+void renderAudio(int16_t *buffer) {
+  uint64_t samplesPerStep =
+    ((uint64_t)SAMPLE_RATE * 60ULL) /
+    ((uint64_t)bpm * 4ULL);
+
+  for (int i = 0; i < BLOCK_SIZE; i++) {
+
+    if (playing && sampleClock >= nextStepSample) {
+      triggerStep(currentStep);
+      currentStep = (currentStep + 1) % STEPS;
+      nextStepSample += samplesPerStep;
+    }
+
+    float mix = 0.0f;
+
+    for (int v = 0; v < VOICE_COUNT; v++) {
+      if (voices[v].active)
+        mix += renderVoice(voices[v]);
+    }
+
+    if (effects) {
+      mix = tanhf(mix * 3.0f);
+      mix = roundf(mix * 40.0f) / 40.0f;
+    }
+
+    mix *= 0.68f;
+
+    if (mix > 1.0f) mix = 1.0f;
+    if (mix < -1.0f) mix = -1.0f;
+
+    buffer[i] = (int16_t)(mix * 32767.0f);
+    sampleClock++;
+  }
+}
+
+// ---------------- AUDIO SERVICE ----------------
+
+void serviceAudio() {
+  // Wait until the speaker queue has room.
+  // Three rotating buffers avoid overwriting active audio.
+  if (M5Cardputer.Speaker.isPlaying(0) < 2) {
+    int16_t *buffer = audioBuffers[bufferIndex];
+
+    renderAudio(buffer);
+
+    bool queued = M5Cardputer.Speaker.playRaw(
+      buffer,
+      BLOCK_SIZE,
+      SAMPLE_RATE,
+      false,
+      1,
+      0,
+      false
+    );
+
+    if (queued) {
+      bufferIndex = (bufferIndex + 1) % BUFFER_COUNT;
+    }
+  }
+}
+
+// ---------------- CLEAR TRACK ----------------
+
+void clearTrack() {
   for (int i = 0; i < STEPS; i++)
     pattern[selectedTrack][i] = false;
 }
 
-static void drawUI() {
-  auto &d = M5Cardputer.Display;
-  d.fillScreen(COL_BG);
+// ---------------- USER INPUT ----------------
 
-  d.setTextSize(1);
-  d.setTextColor(COL_CYAN, COL_BG);
-  d.drawString("ABYSS.DRUM // CHIPSCREAM", 4, 3);
-
-  d.setTextColor(COL_YELLOW, COL_BG);
-  d.drawString(String(bpm) + " BPM", 177, 3);
-
-  d.drawFastHLine(4, 15, 232, COL_GREY);
-
-  for (int row = 0; row < TRACKS; row++) {
-    int y = 20 + row * 13;
-
-    uint16_t labelColor = (row == selectedTrack)
-      ? COL_PINK : COL_WHITE;
-
-    if (muted[row]) labelColor = COL_GREY;
-
-    d.setTextColor(labelColor, COL_BG);
-    d.drawString(trackNames[row], 4, y);
-
-    for (int col = 0; col < STEPS; col++) {
-      int x = 43 + col * 11;
-      uint16_t color = COL_PANEL;
-
-      if (pattern[row][col]) {
-        color = (row < 6) ? COL_CYAN : COL_PINK;
-      }
-
-      if (playing && col == currentStep) {
-        color = COL_YELLOW;
-      }
-
-      d.fillRect(x, y, 8, 9, color);
-      d.drawRect(x, y, 8, 9, COL_GREY);
-    }
-  }
-
-  d.drawFastHLine(4, 126, 232, COL_GREY);
-
-  d.setTextColor(playing ? COL_GREEN : COL_RED, COL_BG);
-  d.drawString(playing ? "PLAY" : "STOP", 4, 128);
-
-  d.setTextColor(COL_WHITE, COL_BG);
-  d.drawString("Z:PLAY  1-8:TRACK  +/-:BPM", 43, 128);
-}
-
-static void handleKey(char key) {
-  if (key >= 'A' && key <= 'Z') key += 32;
+void handleKey(char key) {
+  if (key >= 'A' && key <= 'Z')
+    key += 32;
 
   if (key == 'z' || key == ' ') {
     playing = !playing;
 
     if (playing) {
       currentStep = 0;
-      nextStepSample = sampleCounter;
+      nextStepSample = sampleClock;
     } else {
       for (int i = 0; i < VOICE_COUNT; i++)
         voices[i].active = false;
@@ -352,25 +411,29 @@ static void handleKey(char key) {
     return;
   }
 
-  if (key >= '1' && key <= '8') {
+  // Select tracks 1-9 and 0 (track 10).
+  if (key >= '1' && key <= '9') {
     selectedTrack = key - '1';
     return;
   }
 
+  if (key == '0') {
+    selectedTrack = 9;
+    return;
+  }
+
   if (key == '+' || key == '=') {
-    bpm += 5;
-    if (bpm > 240) bpm = 240;
+    if (bpm < 240) bpm += 5;
     return;
   }
 
   if (key == '-') {
-    bpm -= 5;
-    if (bpm < 60) bpm = 60;
+    if (bpm > 60) bpm -= 5;
     return;
   }
 
   if (key == 'c') {
-    clearSelectedTrack();
+    clearTrack();
     return;
   }
 
@@ -379,13 +442,13 @@ static void handleKey(char key) {
     return;
   }
 
-  if (key == 'f') {
-    fxEnabled = !fxEnabled;
+  if (key == 'x') {
+    effects = !effects;
     return;
   }
 
   if (key == 'v') {
-    loadDemoPattern();
+    demoPattern();
     return;
   }
 
@@ -396,33 +459,107 @@ static void handleKey(char key) {
 
   for (int i = 0; i < STEPS; i++) {
     if (key == stepKeys[i]) {
-      pattern[selectedTrack][i] = !pattern[selectedTrack][i];
+      pattern[selectedTrack][i] =
+        !pattern[selectedTrack][i];
       return;
     }
   }
 }
 
+// ---------------- DISPLAY ----------------
+
+void drawUI() {
+  auto &d = M5Cardputer.Display;
+
+  int screenW = d.width();
+
+  d.fillScreen(BG);
+  d.setTextSize(1);
+
+  d.setTextColor(CYAN, BG);
+  d.drawString("ABYSS // CHIPSCREAM", 3, 3);
+
+  d.setTextColor(YELLOW, BG);
+  d.drawString(String(bpm) + " BPM", screenW - 49, 3);
+
+  d.drawFastHLine(3, 15, screenW - 6, GREY);
+
+  const int startX = 36;
+  const int availableW = screenW - startX - 4;
+  const int cellW = availableW / STEPS;
+
+  for (int row = 0; row < TRACKS; row++) {
+    int y = 19 + row * 10;
+
+    uint16_t labelColor = WHITE;
+
+    if (row == selectedTrack)
+      labelColor = PINK;
+
+    if (muted[row])
+      labelColor = GREY;
+
+    d.setTextColor(labelColor, BG);
+    d.drawString(trackNames[row], 3, y);
+
+    for (int col = 0; col < STEPS; col++) {
+      int x = startX + col * cellW;
+      int w = cellW - 2;
+
+      uint16_t color = PANEL;
+
+      if (pattern[row][col])
+        color = (row < 6) ? CYAN : PINK;
+
+      if (playing && col == currentStep)
+        color = YELLOW;
+
+      d.fillRect(x, y, w, 8, color);
+      d.drawRect(x, y, w, 8, GREY);
+    }
+  }
+
+  d.drawFastHLine(3, 122, screenW - 6, GREY);
+
+  d.setTextColor(playing ? GREEN : RED, BG);
+  d.drawString(playing ? "PLAY" : "STOP", 3, 125);
+
+  d.setTextColor(effects ? CYAN : GREY, BG);
+  d.drawString(effects ? "FX ON" : "FX OFF", 42, 125);
+
+  d.setTextColor(WHITE, BG);
+  d.drawString("Z PLAY  1-0 TRACK", 91, 125);
+}
+
+// ---------------- SETUP ----------------
+
 void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
 
-  M5Cardputer.Display.setRotation(1);
+  // Horizontal landscape orientation.
+  M5Cardputer.Display.setRotation(0);
   M5Cardputer.Display.setTextSize(1);
-  M5Cardputer.Display.fillScreen(COL_BG);
+  M5Cardputer.Display.fillScreen(BG);
 
   M5Cardputer.Speaker.begin();
+  M5Cardputer.Speaker.setVolume(160);
 
   memset(voices, 0, sizeof(voices));
-  loadDemoPattern();
+  memset(muted, 0, sizeof(muted));
 
+  demoPattern();
   drawUI();
 }
+
+// ---------------- MAIN LOOP ----------------
 
 void loop() {
   M5Cardputer.update();
 
   if (M5Cardputer.Keyboard.isChange() &&
       M5Cardputer.Keyboard.isPressed()) {
+
     auto state = M5Cardputer.Keyboard.keysState();
 
     for (auto key : state.word) {
@@ -430,22 +567,11 @@ void loop() {
     }
   }
 
-  // Only refill the PCM buffer after the previous block has finished.
-  if (!M5Cardputer.Speaker.isPlaying(0)) {
-    renderAudioBlock();
-    M5Cardputer.Speaker.playRaw(
-      audioBuffer,
-      AUDIO_BLOCK,
-      SAMPLE_RATE,
-      false,
-      1,
-      0,
-      false
-    );
-  }
+  serviceAudio();
 
   static uint32_t lastDraw = 0;
-  if (millis() - lastDraw >= 90) {
+
+  if (millis() - lastDraw >= 70) {
     drawUI();
     lastDraw = millis();
   }

@@ -13,13 +13,13 @@ const char* trackNames[TRACKS] = {
 
 // Colores RGB565
 const uint16_t BG      = 0x0841;
-const uint16_t WHITE   = 0xFFFF;
-const uint16_t GREEN   = 0x07E0;
-const uint16_t CYAN    = 0x07FF;
-const uint16_t YELLOW  = 0xFFE0;
-const uint16_t RED     = 0xF800;
-const uint16_t GREY    = 0x7BEF;
-const uint16_t DARK    = 0x2104;
+const uint16_t COL_WHITE  = 0xFFFF;
+const uint16_t COL_GREEN  = 0x07E0;
+const uint16_t COL_CYAN   = 0x07FF;
+const uint16_t COL_YELLOW = 0xFFE0;
+const uint16_t COL_RED    = 0xF800;
+const uint16_t COL_GREY   = 0x7BEF;
+const uint16_t COL_DARK   = 0x2104;
 
 bool pattern[TRACKS][STEPS] = {};
 bool playing = false;
